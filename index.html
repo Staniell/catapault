@@ -4,6 +4,7 @@
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
 <title>CATAPAULT!</title>
+<link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'><polygon points='32,4 22,28 22,48 42,48 42,28' fill='%23EF4444' stroke='%23000' stroke-width='3'/><polygon points='32,4 22,28 42,28' fill='%23F97316' stroke='%23000' stroke-width='3'/><circle cx='32' cy='35' r='5' fill='%23BFDBFE' stroke='%23000' stroke-width='2'/><polygon points='22,38 12,52 22,48' fill='%233B82F6' stroke='%23000' stroke-width='2'/><polygon points='42,38 52,52 42,48' fill='%233B82F6' stroke='%23000' stroke-width='2'/><polygon points='26,48 32,62 38,48' fill='%23FACC15'/><polygon points='28,48 32,58 36,48' fill='%23FB923C'/></svg>">
 <style>
 @import url('https://fonts.googleapis.com/css2?family=Fredoka:wght@400;500;600;700&family=Chakra+Petch:wght@400;500;600;700&display=swap');
 
@@ -50,30 +51,6 @@ canvas {
 .hud-card.score { background: #FACC15; }
 .hud-card.level { background: #3B82F6; color: #fff; }
 .hud-card.rockets { background: #FF6B9D; }
-
-#rocketTypeBtn {
-  position: fixed;
-  top: 12px;
-  right: 100px;
-  z-index: 20;
-  background: #EF4444;
-  color: #fff;
-  border: 3px solid #000;
-  box-shadow: 4px 4px 0px #000;
-  padding: 6px 12px;
-  font-family: 'Chakra Petch', sans-serif;
-  font-weight: 700;
-  font-size: 16px;
-  cursor: pointer;
-  pointer-events: all;
-}
-#rocketTypeBtn:active {
-  box-shadow: 1px 1px 0px #000;
-  transform: translate(3px, 3px);
-}
-#rocketTypeBtn.cluster {
-  background: #A855F7;
-}
 
 #soundBtn {
   position: fixed;
@@ -203,7 +180,6 @@ canvas {
   <div class="hud-card level" id="hudLevel">LEVEL 1</div>
   <div class="hud-card rockets" id="hudRockets">ROCKETS: ---</div>
 </div>
-<button id="rocketTypeBtn" onclick="cycleRocketType()">TYPE: NORMAL</button>
 <button id="soundBtn" onclick="toggleSound()">SND: ON</button>
 
 <div id="overlay">
@@ -242,16 +218,349 @@ const MAX_POWER = 22;
 const MIN_POWER = 4;
 const GROUND_H_RATIO = 0.18;
 const CATAPULT_X_RATIO = 0.15;
+const CATAPULT_MAX_X_RATIO = 0.35; // rightmost the catapult can go
+const CATAPULT_MOVE_SPEED = 5;     // pixels per frame for keyboard
+
+// --- CAMERA / WORLD SYSTEM ---
+// World coords: origin top-left, Y down. Camera transforms world→screen.
+let cam = { x: 0, y: 0, zoom: 1, targetZoom: 1, targetX: 0, targetY: 0 };
+
+function worldToScreen(wx, wy) {
+  return {
+    x: (wx - cam.x) * cam.zoom,
+    y: (wy - cam.y) * cam.zoom,
+  };
+}
+
+function screenToWorld(sx, sy) {
+  return {
+    x: sx / cam.zoom + cam.x,
+    y: sy / cam.zoom + cam.y,
+  };
+}
+
+function updateCamera() {
+  // Smoothly lerp toward target
+  cam.zoom += (cam.targetZoom - cam.zoom) * 0.06;
+  cam.x += (cam.targetX - cam.x) * 0.06;
+  cam.y += (cam.targetY - cam.y) * 0.06;
+}
+
+function fitCameraToLevel() {
+  // Compute horizontal extent of all elements
+  const catX = W * CATAPULT_X_RATIO;
+  let minX = catX - 120;
+  let maxX = catX + 120;
+  let highestY = groundY; // highest (smallest Y) object top
+
+  buildings.forEach(b => {
+    if (b.x < minX) minX = b.x - 20;
+    if (b.x + b.w > maxX) maxX = b.x + b.w + 20;
+    if (b.y < highestY) highestY = b.y;
+  });
+
+  platforms.forEach(p => {
+    if (p.x < minX) minX = p.x - 10;
+    if (p.x + p.w > maxX) maxX = p.x + p.w + 10;
+    if (p.y < highestY) highestY = p.y;
+  });
+
+  balloons.forEach(bl => {
+    const bLeft = bl.originX - bl.range - bl.w;
+    const bRight = bl.originX + bl.range + bl.w;
+    if (bLeft < minX) minX = bLeft;
+    if (bRight > maxX) maxX = bRight;
+    if (bl.y - bl.h < highestY) highestY = bl.y - bl.h;
+  });
+
+  // Horizontal padding
+  minX -= 60;
+  maxX += 60;
+  const worldW = maxX - minX;
+
+  // Zoom based on horizontal fit only (ground stays at bottom)
+  const zoomX = W / worldW;
+
+  // Also check if we need to zoom out to show tall content
+  // We want: ground at bottom with small margin, highest object visible with arc room above
+  const groundMargin = 100; // world-space pixels below ground to show (room for power bar + wheels)
+  const arcRoom = 150;     // extra room above highest point for rocket arcs
+  const neededWorldH = (groundY + groundMargin) - (highestY - arcRoom);
+  const zoomY = H / neededWorldH;
+
+  cam.targetZoom = Math.min(zoomX, zoomY, 1); // never zoom in past 1:1
+
+  // Pin ground near the bottom of the screen
+  const visibleW = W / cam.targetZoom;
+  const visibleH = H / cam.targetZoom;
+
+  // X: center horizontally on the content
+  cam.targetX = minX - (visibleW - worldW) / 2;
+  // Y: pin so ground sits near the bottom edge of the screen
+  cam.targetY = (groundY + groundMargin) - visibleH;
+}
+
+// --- TERRAIN / PLATFORMS ---
+// Platforms: elevated ground segments where buildings can sit
+// { x, y (top surface Y in world), w, h (thickness), color }
+let platforms = [];
+let terrainHills = []; // decorative hills: [{x, y, r}]
 
 // --- ROCKET TYPES ---
 const ROCKET_NORMAL = 'normal';
 const ROCKET_CLUSTER = 'cluster';
+
+// --- LEVEL DEFINITIONS ---
+// buildings[].platform: index into platforms array (undefined = ground level)
+// platforms[]: { xOff (ratio 0-1 of battlefield), h (elevation above ground), w (width) }
+function getLevelDef(lvl) {
+  const R = ROCKET_NORMAL, CL = ROCKET_CLUSTER;
+  const defs = [
+    // Level 1: Flat — 2 small buildings, easy intro
+    {
+      buildings: [
+        { type: 'small', hp: 1 },
+        { type: 'small', hp: 1 },
+      ],
+      rockets: [R, R, R],
+      platforms: [],
+      theme: 'plains',
+    },
+    // Level 2: Flat — 3 buildings, slightly harder
+    {
+      buildings: [
+        { type: 'small', hp: 1 },
+        { type: 'medium', hp: 1 },
+        { type: 'small', hp: 1 },
+      ],
+      rockets: [R, R, R, R],
+      platforms: [],
+      theme: 'plains',
+    },
+    // Level 3: Cluster intro! One building on a small hill platform
+    {
+      buildings: [
+        { type: 'medium', hp: 1 },
+        { type: 'medium', hp: 1, platform: 0 },
+        { type: 'small', hp: 1 },
+      ],
+      rockets: [R, R, CL],
+      platforms: [
+        { xOff: 0.45, h: 60, w: 120 },
+      ],
+      clusterIntro: true,
+      theme: 'hills',
+    },
+    // Level 4: Two-tier — ground + elevated platform
+    {
+      buildings: [
+        { type: 'small', hp: 1 },
+        { type: 'medium', hp: 1, platform: 0 },
+        { type: 'medium', hp: 1, platform: 0 },
+        { type: 'small', hp: 1 },
+      ],
+      rockets: [R, R, CL, R],
+      platforms: [
+        { xOff: 0.35, h: 80, w: 200 },
+      ],
+      theme: 'mesa',
+    },
+    // Level 5: Canyon — buildings at different heights
+    {
+      buildings: [
+        { type: 'medium', hp: 1, platform: 0 },
+        { type: 'tall', hp: 2 },
+        { type: 'small', hp: 1, platform: 1 },
+        { type: 'medium', hp: 1 },
+      ],
+      rockets: [R, R, CL, R, R],
+      platforms: [
+        { xOff: 0.15, h: 50, w: 100 },
+        { xOff: 0.6, h: 100, w: 100 },
+      ],
+      theme: 'canyon',
+    },
+    // Level 6: Fortress + first balloon!
+    {
+      buildings: [
+        { type: 'small', hp: 1 },
+        { type: 'tall', hp: 2, platform: 0 },
+        { type: 'medium', hp: 1, platform: 0 },
+        { type: 'medium', hp: 1, platform: 0 },
+        { type: 'small', hp: 1 },
+      ],
+      rockets: [R, CL, R, R, CL, R, R],
+      platforms: [
+        { xOff: 0.25, h: 90, w: 280 },
+      ],
+      balloons: [
+        { xOff: 0.7, altitude: 250, speed: 0.6, range: 120 },
+      ],
+      balloonIntro: true,
+      theme: 'fortress',
+    },
+    // Level 7: Staircase + balloon
+    {
+      buildings: [
+        { type: 'medium', hp: 1 },
+        { type: 'small', hp: 1, platform: 0 },
+        { type: 'tall', hp: 2, platform: 1 },
+        { type: 'small', hp: 1, platform: 2 },
+        { type: 'medium', hp: 1 },
+      ],
+      rockets: [R, CL, R, R, R, CL, R],
+      platforms: [
+        { xOff: 0.2, h: 45, w: 100 },
+        { xOff: 0.45, h: 100, w: 110 },
+        { xOff: 0.7, h: 155, w: 100 },
+      ],
+      balloons: [
+        { xOff: 0.5, altitude: 300, speed: 0.8, range: 100 },
+      ],
+      theme: 'mountain',
+    },
+    // Level 8: Twin towers + 2 balloons at different heights
+    {
+      buildings: [
+        { type: 'medium', hp: 1 },
+        { type: 'tall', hp: 2, platform: 0 },
+        { type: 'tall', hp: 2, platform: 0 },
+        { type: 'small', hp: 1 },
+        { type: 'medium', hp: 1, platform: 1 },
+      ],
+      rockets: [R, CL, R, R, R, CL, R, R, R],
+      platforms: [
+        { xOff: 0.25, h: 70, w: 200 },
+        { xOff: 0.75, h: 50, w: 120 },
+      ],
+      balloons: [
+        { xOff: 0.4, altitude: 220, speed: 0.5, range: 80 },
+        { xOff: 0.8, altitude: 320, speed: -0.7, range: 130 },
+      ],
+      theme: 'fortress',
+    },
+    // Level 9: Skyline + 2 balloons
+    {
+      buildings: [
+        { type: 'small', hp: 1, platform: 0 },
+        { type: 'tall', hp: 2 },
+        { type: 'medium', hp: 1, platform: 1 },
+        { type: 'medium', hp: 1, platform: 1 },
+        { type: 'tall', hp: 2 },
+        { type: 'small', hp: 1, platform: 2 },
+      ],
+      rockets: [R, CL, R, R, CL, R, R, R, CL, R],
+      platforms: [
+        { xOff: 0.05, h: 40, w: 100 },
+        { xOff: 0.4, h: 80, w: 180 },
+        { xOff: 0.85, h: 120, w: 110 },
+      ],
+      balloons: [
+        { xOff: 0.3, altitude: 280, speed: 0.6, range: 100 },
+        { xOff: 0.65, altitude: 350, speed: -0.5, range: 90 },
+      ],
+      theme: 'mountain',
+    },
+    // Level 10: The Citadel + 3 balloons
+    {
+      buildings: [
+        { type: 'small', hp: 1 },
+        { type: 'medium', hp: 1, platform: 0 },
+        { type: 'tall', hp: 2, platform: 1 },
+        { type: 'tall', hp: 2, platform: 1 },
+        { type: 'medium', hp: 1, platform: 0 },
+        { type: 'small', hp: 1 },
+      ],
+      rockets: [R, CL, R, R, R, CL, R, R, R, CL, R],
+      platforms: [
+        { xOff: 0.15, h: 55, w: 300 },
+        { xOff: 0.35, h: 130, w: 180 },
+      ],
+      balloons: [
+        { xOff: 0.2, altitude: 260, speed: 0.7, range: 110 },
+        { xOff: 0.55, altitude: 380, speed: -0.6, range: 130 },
+        { xOff: 0.8, altitude: 200, speed: 0.5, range: 80 },
+      ],
+      theme: 'citadel',
+    },
+  ];
+
+  if (lvl <= defs.length) return defs[lvl - 1];
+
+  // Procedural levels beyond 10
+  const numBuildings = Math.min(4 + Math.floor((lvl - 10) / 2), 7);
+  const bList = [];
+  let totalHp = 0;
+  // Generate 1-3 platforms
+  const numPlats = 1 + Math.floor(Math.random() * 3);
+  const pList = [];
+  for (let i = 0; i < numPlats; i++) {
+    pList.push({
+      xOff: 0.1 + (i / numPlats) * 0.7 + Math.random() * 0.1,
+      h: 40 + Math.random() * 120,
+      w: 80 + Math.random() * 160,
+    });
+  }
+  for (let i = 0; i < numBuildings; i++) {
+    const roll = Math.random();
+    let bType, hp;
+    if (roll < 0.25) { bType = 'small'; hp = 1; }
+    else if (roll < 0.65) { bType = 'medium'; hp = 1; }
+    else { bType = 'tall'; hp = 2; }
+    totalHp += hp;
+    const b = { type: bType, hp };
+    if (Math.random() > 0.5 && pList.length > 0) {
+      b.platform = Math.floor(Math.random() * pList.length);
+    }
+    bList.push(b);
+  }
+  const numRockets = totalHp + 3;
+  const numClusters = Math.min(Math.floor(numRockets / 3), 3);
+  const rList = [];
+  for (let i = 0; i < numRockets; i++) {
+    if (numClusters > 0 && i > 0 && i % Math.floor(numRockets / numClusters) === 0 && rList.filter(r => r === CL).length < numClusters) {
+      rList.push(CL);
+    } else {
+      rList.push(R);
+    }
+  }
+  // Procedural balloons for lvl 11+
+  const numBalloons = Math.min(1 + Math.floor((lvl - 10) / 2), 4);
+  const blList = [];
+  for (let i = 0; i < numBalloons; i++) {
+    blList.push({
+      xOff: 0.15 + Math.random() * 0.7,
+      altitude: 200 + Math.random() * 200,
+      speed: (Math.random() > 0.5 ? 1 : -1) * (0.4 + Math.random() * 0.5),
+      range: 70 + Math.random() * 100,
+    });
+    totalHp += 1; // each balloon = 1 extra hit needed
+  }
+  // Add extra rockets for balloons
+  for (let i = 0; i < numBalloons; i++) rList.push(R);
+
+  const themes = ['plains', 'hills', 'mesa', 'canyon', 'fortress', 'mountain', 'citadel'];
+  return {
+    buildings: bList,
+    rockets: rList.map(t => t),
+    platforms: pList,
+    balloons: blList,
+    theme: themes[Math.floor(Math.random() * themes.length)],
+  };
+}
+
+// Wrap rocket type for queue (procedural returns strings directly)
+function normalizeRocketQueue(rockets) {
+  return rockets.map(r => (typeof r === 'object') ? r.type : r);
+}
 
 // --- STATE ---
 let W, H, groundY, catapultX, catapultBaseY;
 let state = 'MENU'; // MENU, AIMING, FLYING, EXPLODING, LEVEL_COMPLETE, GAME_OVER
 let score = 0;
 let level = 1;
+let rocketQueue = [];    // ordered list of rocket types for the current level
+let rocketIndex = 0;     // which rocket we're on
 let rocketsLeft = 3;
 let buildings = [];
 let particles = [];
@@ -259,6 +568,15 @@ let rocket = null;
 let fragments = []; // cluster fragments in flight
 let selectedRocketType = ROCKET_NORMAL;
 let clusterSplit = false; // has the cluster rocket already split?
+let shownClusterTutorial = false; // only show tutorial once per game
+let catapultMinX = 0;      // leftmost world X
+let catapultMaxX = 0;      // rightmost world X (the boundary line)
+let keysDown = {};          // track held keys
+let balloons = [];              // moving hot air balloon targets
+let shownBalloonTutorial = false;
+let isDraggingCatapult = false; // mouse drag to move catapult horizontally
+let dragCatapultStartX = 0;
+let dragCatapultOrigX = 0;
 let catapultAngle = -Math.PI / 4; // arm angle
 let aimPower = 0;
 let isAiming = false;
@@ -441,20 +759,6 @@ function playSplitSound() {
   osc2.start(); osc2.stop(audioCtx.currentTime + 0.08);
 }
 
-function cycleRocketType() {
-  if (state !== 'AIMING') return;
-  selectedRocketType = selectedRocketType === ROCKET_NORMAL ? ROCKET_CLUSTER : ROCKET_NORMAL;
-  const btn = document.getElementById('rocketTypeBtn');
-  if (selectedRocketType === ROCKET_CLUSTER) {
-    btn.textContent = 'TYPE: CLUSTER';
-    btn.classList.add('cluster');
-  } else {
-    btn.textContent = 'TYPE: NORMAL';
-    btn.classList.remove('cluster');
-  }
-  playClickSound();
-}
-
 function toggleSound() {
   soundEnabled = !soundEnabled;
   document.getElementById('soundBtn').textContent = 'SND: ' + (soundEnabled ? 'ON' : 'OFF');
@@ -468,7 +772,11 @@ function resize() {
   canvas.width = W;
   canvas.height = H;
   groundY = H - H * GROUND_H_RATIO;
-  catapultX = W * CATAPULT_X_RATIO;
+  catapultMinX = W * 0.05;
+  catapultMaxX = W * CATAPULT_MAX_X_RATIO;
+  // Keep catapult within bounds on resize
+  if (!catapultX) catapultX = W * CATAPULT_X_RATIO;
+  catapultX = Math.max(catapultMinX, Math.min(catapultMaxX, catapultX));
   catapultBaseY = groundY;
 }
 window.addEventListener('resize', resize);
@@ -492,46 +800,152 @@ generateClouds();
 // --- BUILDINGS ---
 function generateBuildings() {
   buildings = [];
-  const minX = W * 0.4;
-  const maxX = W - 60;
-  const count = Math.min(2 + level, 7);
-  const spacing = (maxX - minX) / count;
+  platforms = [];
+  terrainHills = [];
 
-  for (let i = 0; i < count; i++) {
-    const type = Math.random();
-    let w, h, hp, pts;
-    if (type < 0.3) { // small
-      w = 40 + Math.random() * 20;
-      h = 50 + Math.random() * 40;
-      hp = 1; pts = 100;
-    } else if (type < 0.7) { // medium
-      w = 50 + Math.random() * 30;
-      h = 80 + Math.random() * 60;
-      hp = 1; pts = 200;
-    } else { // tall
-      w = 45 + Math.random() * 25;
-      h = 130 + Math.random() * 70;
-      hp = 2; pts = 300;
+  const def = getLevelDef(level);
+  const count = def.buildings.length;
+  const battlefieldStart = W * 0.35;
+  const battlefieldEnd = W * 0.95;
+  const battlefieldW = battlefieldEnd - battlefieldStart;
+
+  // Create platforms in world coords
+  (def.platforms || []).forEach(pDef => {
+    const px = battlefieldStart + pDef.xOff * battlefieldW;
+    const pw = pDef.w * (W / 1200);
+    const ph = 18 * (W / 1200); // platform thickness
+    const surfaceY = groundY - pDef.h * (H / 800);
+    platforms.push({
+      x: px - pw / 2,
+      y: surfaceY,
+      w: pw,
+      h: ph,
+      elevation: pDef.h * (H / 800),
+      color: def.theme === 'fortress' || def.theme === 'citadel' ? '#78716C' :
+             def.theme === 'canyon' ? '#D97706' :
+             def.theme === 'mountain' ? '#6B7280' : '#92400E',
+    });
+  });
+
+  // Generate decorative hills based on theme
+  if (def.theme === 'hills' || def.theme === 'mountain') {
+    for (let i = 0; i < 4; i++) {
+      terrainHills.push({
+        x: battlefieldStart + Math.random() * battlefieldW,
+        r: 30 + Math.random() * 60,
+      });
     }
+  }
 
-    // Scale buildings relative to screen
-    w = w * (W / 1200);
-    h = h * (H / 800);
-    if (h < 40) h = 40;
+  // Place buildings
+  // Separate buildings by platform assignment
+  const groundBuildings = [];
+  const platBuildings = {}; // platform index -> [buildingDefs]
+  def.buildings.forEach((bDef, i) => {
+    if (bDef.platform !== undefined) {
+      if (!platBuildings[bDef.platform]) platBuildings[bDef.platform] = [];
+      platBuildings[bDef.platform].push({ ...bDef, origIndex: i });
+    } else {
+      groundBuildings.push({ ...bDef, origIndex: i });
+    }
+  });
 
-    const x = minX + i * spacing + spacing * 0.2 + Math.random() * spacing * 0.4;
-    buildings.push({
-      x: x - w / 2,
-      y: groundY - h,
-      w, h,
-      hp, maxHp: hp, pts,
-      color: C.buildingColors[i % C.buildingColors.length],
-      destroyed: false,
-      collapsing: false,
-      collapseProgress: 0,
-      windowColor: Math.random() > 0.5 ? C.yellow : C.white,
+  // Place ground-level buildings
+  const groundSlots = [];
+  // Find ground spaces not occupied by platform pillars
+  let availableX = battlefieldStart;
+  // Simple: spread ground buildings across the battlefield
+  if (groundBuildings.length > 0) {
+    const gSpacing = battlefieldW / (groundBuildings.length + 1);
+    groundBuildings.forEach((bDef, gi) => {
+      const bData = makeBuildingData(bDef, battlefieldStart + (gi + 1) * gSpacing, groundY);
+      buildings.push(bData);
     });
   }
+
+  // Place platform buildings
+  Object.keys(platBuildings).forEach(pIdx => {
+    const plat = platforms[pIdx];
+    if (!plat) return;
+    const bDefs = platBuildings[pIdx];
+    const pSpacing = plat.w / (bDefs.length + 1);
+    bDefs.forEach((bDef, bi) => {
+      const bx = plat.x + (bi + 1) * pSpacing;
+      const bData = makeBuildingData(bDef, bx, plat.y);
+      bData.onPlatform = true;
+      buildings.push(bData);
+    });
+  });
+
+  // Spawn balloons
+  balloons = [];
+  const balloonColors = ['#EF4444', '#FACC15', '#3B82F6', '#A855F7', '#4ADE80', '#FB923C', '#FF6B9D'];
+  (def.balloons || []).forEach((blDef, i) => {
+    const cx = battlefieldStart + blDef.xOff * battlefieldW;
+    const cy = groundY - blDef.altitude * (H / 800);
+    balloons.push({
+      x: cx,
+      y: cy,
+      originX: cx,
+      speed: blDef.speed * (W / 1200),
+      range: blDef.range * (W / 1200),
+      w: 50 * (W / 1200),
+      h: 70 * (H / 800),
+      hp: 1,
+      pts: 250,
+      destroyed: false,
+      color: balloonColors[i % balloonColors.length],
+      phase: Math.random() * Math.PI * 2, // bob phase
+    });
+  });
+}
+
+function makeBuildingData(bDef, centerX, baseY) {
+  let w, h, pts;
+  if (bDef.type === 'small') {
+    w = 40 + Math.random() * 20;
+    h = 50 + Math.random() * 40;
+    pts = 100;
+  } else if (bDef.type === 'medium') {
+    w = 50 + Math.random() * 30;
+    h = 80 + Math.random() * 60;
+    pts = 200;
+  } else {
+    w = 45 + Math.random() * 25;
+    h = 130 + Math.random() * 70;
+    pts = 300;
+  }
+  w = w * (W / 1200);
+  h = h * (H / 800);
+  if (h < 40) h = 40;
+
+  return {
+    x: centerX - w / 2,
+    y: baseY - h,
+    w, h,
+    hp: bDef.hp, maxHp: bDef.hp, pts,
+    color: C.buildingColors[bDef.origIndex % C.buildingColors.length],
+    destroyed: false,
+    collapsing: false,
+    collapseProgress: 0,
+    windowColor: Math.random() > 0.5 ? C.yellow : C.white,
+  };
+}
+
+// --- LEVEL SETUP ---
+function setupLevel() {
+  const def = getLevelDef(level);
+  rocketQueue = normalizeRocketQueue(def.rockets);
+  rocketIndex = 0;
+  rocketsLeft = rocketQueue.length;
+  selectedRocketType = rocketQueue[0];
+  generateBuildings();
+  // Fit camera after a frame so positions are calculated
+  fitCameraToLevel();
+  // Snap camera instantly on level start
+  cam.zoom = cam.targetZoom;
+  cam.x = cam.targetX;
+  cam.y = cam.targetY;
 }
 
 // --- PARTICLES ---
@@ -597,6 +1011,20 @@ function spawnTrailParticle(x, y) {
   });
 }
 
+// --- SURFACE COLLISION HELPER ---
+// Returns the Y of the surface at world position (x, y), or null if not hitting any surface
+function checkSurfaceHit(x, y) {
+  // Check platforms first (they're above ground)
+  for (const p of platforms) {
+    if (x >= p.x && x <= p.x + p.w && y >= p.y && y <= p.y + p.h + 5) {
+      return p.y;
+    }
+  }
+  // Check ground
+  if (y >= groundY) return groundY;
+  return null;
+}
+
 // --- DRAWING HELPERS ---
 function drawRect(x, y, w, h, fill, borderW) {
   ctx.fillStyle = fill;
@@ -610,11 +1038,180 @@ function drawRect(x, y, w, h, fill, borderW) {
 
 // --- DRAW SCENERY ---
 function drawSky() {
-  const grad = ctx.createLinearGradient(0, 0, 0, groundY);
+  const grad = ctx.createLinearGradient(0, 0, 0, H);
   grad.addColorStop(0, C.sky2);
-  grad.addColorStop(1, C.sky1);
+  grad.addColorStop(0.7, C.sky1);
+  grad.addColorStop(1, '#D9F99D');
   ctx.fillStyle = grad;
-  ctx.fillRect(0, 0, W, groundY);
+  ctx.fillRect(0, 0, W, H);
+}
+
+function drawCatapultBoundary() {
+  if (state !== 'AIMING' && state !== 'MENU') return;
+  if (isAiming) return; // hide while actively aiming
+  const bx = catapultMaxX;
+  // Dashed vertical line
+  ctx.save();
+  ctx.strokeStyle = '#EF4444';
+  ctx.lineWidth = 2.5;
+  ctx.setLineDash([10, 8]);
+  ctx.globalAlpha = 0.5;
+  ctx.beginPath();
+  ctx.moveTo(bx, groundY - 300);
+  ctx.lineTo(bx, groundY);
+  ctx.stroke();
+  ctx.setLineDash([]);
+  // Small label at top of line
+  ctx.globalAlpha = 0.6;
+  ctx.fillStyle = '#EF4444';
+  ctx.font = `bold 11px 'Chakra Petch', sans-serif`;
+  ctx.textAlign = 'center';
+  ctx.fillText('MAX', bx, groundY - 305);
+  ctx.restore();
+}
+
+function drawBalloons() {
+  balloons.forEach(bl => {
+    if (bl.destroyed) return;
+    const cx = bl.x;
+    const cy = bl.y;
+    const bw = bl.w;
+    const bh = bl.h;
+    const envW = bw * 0.9;
+    const envH = bh * 0.65;
+
+    // Ropes
+    ctx.strokeStyle = C.black;
+    ctx.lineWidth = 1.5;
+    ctx.beginPath();
+    ctx.moveTo(cx - envW * 0.3, cy + envH * 0.45);
+    ctx.lineTo(cx - bw * 0.2, cy + bh * 0.5);
+    ctx.stroke();
+    ctx.beginPath();
+    ctx.moveTo(cx + envW * 0.3, cy + envH * 0.45);
+    ctx.lineTo(cx + bw * 0.2, cy + bh * 0.5);
+    ctx.stroke();
+
+    // Basket
+    ctx.fillStyle = '#92400E';
+    ctx.strokeStyle = C.black;
+    ctx.lineWidth = 2;
+    const basketW = bw * 0.35;
+    const basketH = bh * 0.18;
+    ctx.fillRect(cx - basketW / 2, cy + bh * 0.42, basketW, basketH);
+    ctx.strokeRect(cx - basketW / 2, cy + bh * 0.42, basketW, basketH);
+    // Basket weave lines
+    ctx.strokeStyle = '#78350F';
+    ctx.lineWidth = 1;
+    ctx.beginPath();
+    ctx.moveTo(cx - basketW / 2, cy + bh * 0.42 + basketH / 2);
+    ctx.lineTo(cx + basketW / 2, cy + bh * 0.42 + basketH / 2);
+    ctx.stroke();
+
+    // Envelope (the balloon)
+    ctx.fillStyle = bl.color;
+    ctx.strokeStyle = C.black;
+    ctx.lineWidth = 3;
+    ctx.beginPath();
+    ctx.ellipse(cx, cy, envW / 2, envH / 2, 0, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.stroke();
+
+    // Decorative stripes
+    ctx.strokeStyle = C.white;
+    ctx.lineWidth = 2.5;
+    ctx.globalAlpha = 0.4;
+    ctx.beginPath();
+    ctx.ellipse(cx, cy, envW / 2, envH / 2, 0, -0.5, 0.5);
+    ctx.stroke();
+    ctx.beginPath();
+    ctx.ellipse(cx, cy, envW * 0.3, envH / 2, 0, -0.8, 0.8);
+    ctx.stroke();
+    ctx.globalAlpha = 1;
+
+    // Highlight
+    ctx.fillStyle = '#FFFFFF';
+    ctx.globalAlpha = 0.25;
+    ctx.beginPath();
+    ctx.ellipse(cx - envW * 0.15, cy - envH * 0.15, envW * 0.15, envH * 0.2, -0.3, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.globalAlpha = 1;
+
+    // HP indicator for damaged balloons (if ever multi-hp)
+    // Target marker — small crosshair
+    ctx.strokeStyle = C.black;
+    ctx.lineWidth = 1;
+    ctx.globalAlpha = 0.3;
+    ctx.beginPath();
+    ctx.moveTo(cx - 6, cy); ctx.lineTo(cx + 6, cy);
+    ctx.moveTo(cx, cy - 6); ctx.lineTo(cx, cy + 6);
+    ctx.stroke();
+    ctx.globalAlpha = 1;
+  });
+}
+
+function drawPlatforms() {
+  platforms.forEach(p => {
+    // Support pillar(s) down to ground
+    const pillarW = Math.min(p.w * 0.15, 20);
+    ctx.fillStyle = '#57534E';
+    ctx.strokeStyle = C.black;
+    ctx.lineWidth = 2;
+    // Left pillar
+    ctx.fillRect(p.x + pillarW, p.y + p.h, pillarW, groundY - p.y - p.h);
+    ctx.strokeRect(p.x + pillarW, p.y + p.h, pillarW, groundY - p.y - p.h);
+    // Right pillar
+    ctx.fillRect(p.x + p.w - pillarW * 2, p.y + p.h, pillarW, groundY - p.y - p.h);
+    ctx.strokeRect(p.x + p.w - pillarW * 2, p.y + p.h, pillarW, groundY - p.y - p.h);
+    // Center pillar for wide platforms
+    if (p.w > 180) {
+      ctx.fillRect(p.x + p.w / 2 - pillarW / 2, p.y + p.h, pillarW, groundY - p.y - p.h);
+      ctx.strokeRect(p.x + p.w / 2 - pillarW / 2, p.y + p.h, pillarW, groundY - p.y - p.h);
+    }
+
+    // Platform surface
+    ctx.fillStyle = p.color;
+    ctx.strokeStyle = C.black;
+    ctx.lineWidth = 3;
+    ctx.fillRect(p.x, p.y, p.w, p.h);
+    ctx.strokeRect(p.x, p.y, p.w, p.h);
+
+    // Top edge accent
+    ctx.fillStyle = '#A8A29E';
+    ctx.fillRect(p.x, p.y, p.w, 4);
+    ctx.strokeStyle = C.black;
+    ctx.lineWidth = 1;
+    ctx.strokeRect(p.x, p.y, p.w, 4);
+
+    // Cross bracing for tall platforms
+    if (p.elevation > 60) {
+      ctx.strokeStyle = '#78716C';
+      ctx.lineWidth = 2;
+      const midX = p.x + p.w / 2;
+      ctx.beginPath();
+      ctx.moveTo(p.x + pillarW * 1.5, p.y + p.h);
+      ctx.lineTo(p.x + p.w - pillarW * 1.5, groundY - 10);
+      ctx.stroke();
+      ctx.beginPath();
+      ctx.moveTo(p.x + p.w - pillarW * 1.5, p.y + p.h);
+      ctx.lineTo(p.x + pillarW * 1.5, groundY - 10);
+      ctx.stroke();
+    }
+  });
+}
+
+function drawTerrainHills() {
+  ctx.fillStyle = '#86EFAC';
+  ctx.strokeStyle = C.groundLine;
+  ctx.lineWidth = 2;
+  terrainHills.forEach(hill => {
+    ctx.beginPath();
+    ctx.arc(hill.x, groundY, hill.r, Math.PI, 0);
+    ctx.fill();
+    ctx.beginPath();
+    ctx.arc(hill.x, groundY, hill.r, Math.PI, 0);
+    ctx.stroke();
+  });
 }
 
 function drawSun() {
@@ -650,31 +1247,35 @@ function drawSun() {
 }
 
 function drawGround() {
+  // Draw ground extra wide to cover any camera pan
+  const extL = -500;
+  const extR = W + 1000;
+
   // Background hills
   ctx.fillStyle = '#86EFAC';
   ctx.beginPath();
-  ctx.moveTo(0, groundY);
-  for (let x = 0; x <= W; x += 2) {
+  ctx.moveTo(extL, groundY);
+  for (let x = extL; x <= extR; x += 4) {
     const y = groundY - 15 - Math.sin(x * 0.005) * 12 - Math.sin(x * 0.012) * 8;
     ctx.lineTo(x, y);
   }
-  ctx.lineTo(W, groundY);
+  ctx.lineTo(extR, groundY);
   ctx.closePath();
   ctx.fill();
 
   // Main ground
   ctx.fillStyle = C.ground;
-  ctx.fillRect(0, groundY, W, H - groundY);
+  ctx.fillRect(extL, groundY, extR - extL, H * 2);
   ctx.strokeStyle = C.groundLine;
   ctx.lineWidth = 3;
   ctx.beginPath();
-  ctx.moveTo(0, groundY);
-  ctx.lineTo(W, groundY);
+  ctx.moveTo(extL, groundY);
+  ctx.lineTo(extR, groundY);
   ctx.stroke();
 
   // Grass tufts
   ctx.fillStyle = C.groundDark;
-  for (let x = 0; x < W; x += 18) {
+  for (let x = extL; x < extR; x += 18) {
     const h = 4 + Math.sin(x * 0.3 + animFrame * 0.01) * 3;
     ctx.fillRect(x, groundY - h, 3, h);
   }
@@ -1139,6 +1740,23 @@ function drawFlyingRocket() {
 function update() {
   animFrame++;
 
+  // Update balloons (always move, even during flight)
+  balloons.forEach(bl => {
+    if (bl.destroyed) return;
+    bl.x = bl.originX + Math.sin(animFrame * 0.02 * Math.abs(bl.speed) + bl.phase) * bl.range;
+    bl.y += Math.sin(animFrame * 0.03 + bl.phase) * 0.3; // gentle vertical bob
+  });
+
+  // Keyboard catapult movement (A/D or ArrowLeft/ArrowRight)
+  if (state === 'AIMING' && !isAiming) {
+    if (keysDown['a'] || keysDown['arrowleft']) {
+      catapultX = Math.max(catapultMinX, catapultX - CATAPULT_MOVE_SPEED);
+    }
+    if (keysDown['d'] || keysDown['arrowright']) {
+      catapultX = Math.min(catapultMaxX, catapultX + CATAPULT_MOVE_SPEED);
+    }
+  }
+
   // Particles
   particles = particles.filter(p => {
     p.x += p.vx;
@@ -1207,10 +1825,28 @@ function update() {
       }
     }
 
-    // Ground collision
-    if (!hit && rocket.y >= groundY) {
-      hit = true;
-      handleHit(rocket.x, groundY);
+    // Balloon collision
+    if (!hit) {
+      for (const bl of balloons) {
+        if (bl.destroyed) continue;
+        const dx = rocket.x - bl.x;
+        const dy = rocket.y - bl.y;
+        if (Math.abs(dx) < bl.w * 0.6 && Math.abs(dy) < bl.h * 0.5) {
+          hit = true;
+          handleBalloonHit(bl, rocket.x, rocket.y);
+          handleHit(rocket.x, rocket.y);
+          break;
+        }
+      }
+    }
+
+    // Ground / platform collision
+    if (!hit) {
+      const surfY = checkSurfaceHit(rocket.x, rocket.y);
+      if (surfY !== null) {
+        hit = true;
+        handleHit(rocket.x, surfY);
+      }
     }
 
     // Off screen
@@ -1240,13 +1876,26 @@ function update() {
         if (f.x > b.x - 6 && f.x < b.x + b.w + 6 &&
             f.y > b.y - 6 && f.y < b.y + b.h + 6) {
           handleFragmentHit(f.x, f.y);
-          return false; // remove fragment
+          return false;
         }
       }
 
-      // Ground collision
-      if (f.y >= groundY) {
-        handleFragmentHit(f.x, groundY);
+      // Balloon collision
+      for (const bl of balloons) {
+        if (bl.destroyed) continue;
+        const bdx = f.x - bl.x;
+        const bdy = f.y - bl.y;
+        if (Math.abs(bdx) < bl.w * 0.6 && Math.abs(bdy) < bl.h * 0.5) {
+          handleBalloonHit(bl, f.x, f.y);
+          handleFragmentHit(f.x, f.y);
+          return false;
+        }
+      }
+
+      // Ground / platform collision
+      const fSurf = checkSurfaceHit(f.x, f.y);
+      if (fSurf !== null) {
+        handleFragmentHit(f.x, fSurf);
         return false;
       }
 
@@ -1272,6 +1921,19 @@ function update() {
     if (explosionTimer <= 0) {
       checkGameState();
     }
+  }
+}
+
+function handleBalloonHit(bl, x, y) {
+  bl.hp--;
+  if (bl.hp <= 0) {
+    bl.destroyed = true;
+    score += bl.pts;
+    playScoreSound();
+    // Big colorful burst — balloon popping
+    spawnParticles(x, y, 60, [bl.color, C.yellow, C.white, C.orange], 4, 14, 3, 10, 25, 65, 0.08);
+    // Falling basket debris
+    spawnParticles(x, y + bl.h * 0.4, 15, ['#92400E', '#78350F', C.black], 4, 10, 1, 4, 40, 80, 0.18);
   }
 }
 
@@ -1369,7 +2031,9 @@ function splitClusterRocket() {
 }
 
 function checkGameState() {
-  const allDestroyed = buildings.every(b => b.destroyed || b.collapsing);
+  const allBuildingsDown = buildings.every(b => b.destroyed || b.collapsing);
+  const allBalloonsDown = balloons.every(bl => bl.destroyed);
+  const allDestroyed = allBuildingsDown && allBalloonsDown;
 
   if (allDestroyed) {
     // Level complete
@@ -1388,19 +2052,38 @@ function checkGameState() {
 }
 
 // --- CONTROLS ---
+// --- KEYBOARD INPUT ---
+window.addEventListener('keydown', e => { keysDown[e.key.toLowerCase()] = true; });
+window.addEventListener('keyup', e => { keysDown[e.key.toLowerCase()] = false; });
+
 canvas.addEventListener('mousedown', onPointerDown);
 canvas.addEventListener('mousemove', (e) => {
   // Change cursor based on context
   if (state === 'FLYING' && rocket && rocket.type === ROCKET_CLUSTER && !clusterSplit) {
     canvas.style.cursor = 'pointer';
-  } else if (state === 'AIMING' && e.clientX < W * 0.4) {
-    canvas.style.cursor = 'grab';
+  } else if (state === 'AIMING' && e.clientX < (catapultX - cam.x) * cam.zoom + 150 * cam.zoom) {
+    const catScreenY = (catapultBaseY - cam.y) * cam.zoom;
+    if (e.clientY > catScreenY - 40 * cam.zoom) {
+      canvas.style.cursor = 'ew-resize';
+    } else {
+      canvas.style.cursor = 'grab';
+    }
   } else {
     canvas.style.cursor = 'default';
   }
   onPointerMove(e);
 });
 canvas.addEventListener('mouseup', onPointerUp);
+canvas.addEventListener('wheel', e => {
+  if (!isAiming) return;
+  e.preventDefault();
+  // Scroll up = higher angle, scroll down = lower angle
+  // Each tick adjusts by 2 degrees
+  const currentDeg = (-catapultAngle) * 180 / Math.PI;
+  const step = e.deltaY < 0 ? 2 : -2;
+  const newDeg = Math.max(10, Math.min(80, currentDeg + step));
+  catapultAngle = -(newDeg * Math.PI / 180);
+}, { passive: false });
 canvas.addEventListener('touchstart', e => { e.preventDefault(); onPointerDown(touchToMouse(e)); }, { passive: false });
 canvas.addEventListener('touchmove', e => { e.preventDefault(); onPointerMove(touchToMouse(e)); }, { passive: false });
 canvas.addEventListener('touchend', e => { e.preventDefault(); onPointerUp(touchToMouse(e)); }, { passive: false });
@@ -1420,8 +2103,19 @@ function onPointerDown(e) {
   if (state !== 'AIMING') return;
   const mx = e.clientX, my = e.clientY;
 
-  // Click anywhere in the left 40% of screen to aim
-  if (mx < W * 0.4) {
+  const catScreenX = (catapultX - cam.x) * cam.zoom;
+  const catScreenY = (catapultBaseY - cam.y) * cam.zoom;
+
+  // Check if clicking near the catapult base (bottom third) → horizontal drag
+  if (mx < catScreenX + 150 * cam.zoom && my > catScreenY - 40 * cam.zoom) {
+    isDraggingCatapult = true;
+    dragCatapultStartX = mx;
+    dragCatapultOrigX = catapultX;
+    return;
+  }
+
+  // Click in the left portion of screen (catapult zone) to aim
+  if (mx < catScreenX + 150 * cam.zoom) {
     isAiming = true;
     aimStartX = mx;
     aimStartY = my;
@@ -1430,23 +2124,36 @@ function onPointerDown(e) {
 }
 
 function onPointerMove(e) {
-  if (!isAiming) return;
   const mx = e.clientX, my = e.clientY;
+
+  // Horizontal catapult drag
+  if (isDraggingCatapult) {
+    const dx = (mx - dragCatapultStartX) / cam.zoom;
+    catapultX = Math.max(catapultMinX, Math.min(catapultMaxX, dragCatapultOrigX + dx));
+    return;
+  }
+
+  if (!isAiming) return;
   const dy = aimStartY - my; // Inverted: drag up = higher angle
   const dx = mx - aimStartX;
 
   // Angle: dragging up increases angle (more vertical launch)
-  // Map vertical drag to 10-80 degrees
-  const dragNorm = Math.max(0, dy) / (H * 0.35);
+  // Full range (10-80°) requires dragging ~65% of screen height
+  const dragNorm = Math.max(0, dy) / (H * 0.65);
   const angleDeg = 10 + Math.min(1, dragNorm) * 70;
   catapultAngle = -(angleDeg * Math.PI / 180);
 
-  // Power from total drag distance
+  // Power from total drag distance — same wider range
   const dist = Math.sqrt(dx * dx + dy * dy);
-  aimPower = Math.min(MAX_POWER, MIN_POWER + (dist / (H * 0.35)) * (MAX_POWER - MIN_POWER));
+  aimPower = Math.min(MAX_POWER, MIN_POWER + (dist / (H * 0.65)) * (MAX_POWER - MIN_POWER));
 }
 
 function onPointerUp(e) {
+  if (isDraggingCatapult) {
+    isDraggingCatapult = false;
+    return;
+  }
+
   if (!isAiming) return;
   isAiming = false;
 
@@ -1467,6 +2174,7 @@ function launchRocket() {
   const tipX = pivotX + Math.cos(catapultAngle) * armLen;
   const tipY = pivotY + Math.sin(catapultAngle) * armLen;
 
+  const currentType = rocketQueue[rocketIndex] || ROCKET_NORMAL;
   const launchAngle = -catapultAngle;
   rocket = {
     x: tipX,
@@ -1474,11 +2182,15 @@ function launchRocket() {
     vx: Math.cos(launchAngle) * aimPower,
     vy: -Math.sin(launchAngle) * aimPower,
     angle: 0,
-    type: selectedRocketType,
+    type: currentType,
   };
   clusterSplit = false;
 
+  rocketIndex++;
   rocketsLeft--;
+  // Set next rocket type for catapult display
+  selectedRocketType = rocketQueue[rocketIndex] || ROCKET_NORMAL;
+
   state = 'FLYING';
   playLaunchSound();
   spawnLaunchParticles(tipX, tipY);
@@ -1500,10 +2212,17 @@ function launchRocket() {
 function updateHUD() {
   document.getElementById('hudScore').textContent = `SCORE: ${score}`;
   document.getElementById('hudLevel').textContent = `LEVEL ${level}`;
+  // Show remaining rockets with type indicators: R = normal, C = cluster
   let rStr = '';
-  for (let i = 0; i < rocketsLeft; i++) rStr += '\u25CF ';
-  for (let i = rocketsLeft; i < 3 + Math.floor(level / 3); i++) rStr += '\u25CB ';
-  document.getElementById('hudRockets').textContent = `ROCKETS: ${rStr}`;
+  for (let i = rocketIndex; i < rocketQueue.length; i++) {
+    if (i === rocketIndex) {
+      // Current (next to fire) — highlighted
+      rStr += rocketQueue[i] === ROCKET_CLUSTER ? '[C] ' : '[R] ';
+    } else {
+      rStr += rocketQueue[i] === ROCKET_CLUSTER ? 'C ' : 'R ';
+    }
+  }
+  document.getElementById('hudRockets').textContent = `ROCKETS: ${rStr || 'NONE'}`;
 }
 
 // --- OVERLAYS ---
@@ -1526,11 +2245,56 @@ function showMenu() {
       1. Click &amp; drag on the <strong>left side</strong> to aim<br>
       2. Drag <strong>UP</strong> for angle, drag <strong>FURTHER</strong> for power<br>
       3. <strong>Release</strong> to launch the rocket<br>
-      4. No aiming guide — trust your instincts!<br><br>
-      <strong style="color:#A855F7;">CLUSTER ROCKET:</strong> Switch type with the <strong>TYPE</strong> button. Click mid-flight to split into 3 fragments!
+      4. <strong>A/D</strong> or drag the base to move the catapult<br>
+      5. No aiming guide — trust your instincts!
     </div>
     <button class="btn btn-play" onclick="startGame()">LAUNCH!</button>
   `);
+}
+
+function showClusterTutorial() {
+  state = 'MENU'; // pause the game
+  showOverlay(`
+    <div style="font-size:14px; background:#A855F7; color:#fff; border:2px solid #000; display:inline-block; padding:2px 12px; margin-bottom:8px; font-family:'Chakra Petch',sans-serif; font-weight:700;">NEW WEAPON UNLOCKED</div>
+    <h2 style="color: #A855F7; text-shadow: 2px 2px 0px #000; -webkit-text-stroke: 1px #000;">CLUSTER ROCKET</h2>
+    <div class="instructions" style="text-align:left;">
+      <p style="margin-bottom:8px;">A <strong style="color:#A855F7;">purple rocket</strong> has been added to your arsenal!</p>
+      <p style="margin-bottom:8px;">It appears <strong>automatically</strong> in your rocket queue — look for the <strong style="color:#A855F7;">[C]</strong> in your HUD.</p>
+      <p style="margin-bottom:8px;"><strong>How it works:</strong></p>
+      <p style="margin-bottom:4px;">1. Launch it like a normal rocket</p>
+      <p style="margin-bottom:4px;">2. While it's flying, <strong>CLICK anywhere</strong> to split it</p>
+      <p style="margin-bottom:8px;">3. It breaks into <strong>3 fragments</strong> that spread out (up, middle, down)</p>
+      <p style="font-size:13px; color:#666;">Tip: Split it early for wider spread, or late for focused damage!</p>
+    </div>
+    <button class="btn" style="background:#A855F7; color:#fff;" onclick="dismissClusterTutorial()">GOT IT!</button>
+  `);
+}
+
+function dismissClusterTutorial() {
+  hideOverlay();
+  state = 'AIMING';
+  updateHUD();
+}
+
+function showBalloonTutorial() {
+  state = 'MENU';
+  showOverlay(`
+    <div style="font-size:14px; background:#EF4444; color:#fff; border:2px solid #000; display:inline-block; padding:2px 12px; margin-bottom:8px; font-family:'Chakra Petch',sans-serif; font-weight:700;">NEW TARGET</div>
+    <h2 style="color: #EF4444; text-shadow: 2px 2px 0px #000; -webkit-text-stroke: 1px #000;">HOT AIR BALLOONS</h2>
+    <div class="instructions" style="text-align:left;">
+      <p style="margin-bottom:8px;">Colorful <strong>hot air balloons</strong> are now floating above the battlefield!</p>
+      <p style="margin-bottom:8px;">They <strong>move back and forth</strong> — time your shot carefully.</p>
+      <p style="margin-bottom:8px;">You must <strong>destroy all balloons AND buildings</strong> to clear the level.</p>
+      <p style="font-size:13px; color:#666;">Tip: Cluster rockets are great for catching moving targets!</p>
+    </div>
+    <button class="btn" style="background:#EF4444; color:#fff;" onclick="dismissBalloonTutorial()">GOT IT!</button>
+  `);
+}
+
+function dismissBalloonTutorial() {
+  hideOverlay();
+  state = 'AIMING';
+  updateHUD();
 }
 
 function showLevelComplete(bonus) {
@@ -1555,18 +2319,18 @@ function startGame() {
   hideOverlay();
   score = 0;
   level = 1;
-  rocketsLeft = 3;
   buildings = [];
   particles = [];
   rocket = null;
   fragments = [];
   clusterSplit = false;
-  selectedRocketType = ROCKET_NORMAL;
-  const btn = document.getElementById('rocketTypeBtn');
-  btn.textContent = 'TYPE: NORMAL';
-  btn.classList.remove('cluster');
+  shownClusterTutorial = false;
+  shownBalloonTutorial = false;
+  balloons = [];
+  catapultX = W * CATAPULT_X_RATIO;
   catapultAngle = -Math.PI / 4;
-  generateBuildings();
+  animFrame = 0;
+  setupLevel();
   state = 'AIMING';
   updateHUD();
   ensureAudio();
@@ -1580,83 +2344,152 @@ function startGame() {
 function nextLevel() {
   hideOverlay();
   level++;
-  rocketsLeft = 3 + Math.floor(level / 3);
   particles = [];
   rocket = null;
   fragments = [];
   clusterSplit = false;
   catapultAngle = -Math.PI / 4;
-  generateBuildings();
+  animFrame = 0;
+  setupLevel();
+
+  // Check if this level introduces new mechanics
+  const def = getLevelDef(level);
+  if (def.clusterIntro && !shownClusterTutorial) {
+    shownClusterTutorial = true;
+    showClusterTutorial();
+    return;
+  }
+  if (def.balloonIntro && !shownBalloonTutorial) {
+    shownBalloonTutorial = true;
+    showBalloonTutorial();
+    return;
+  }
+
   state = 'AIMING';
   updateHUD();
 }
 
 // --- MAIN DRAW ---
 function draw() {
-  ctx.save();
-  ctx.translate(shakeX, shakeY);
+  // Clear full screen
+  ctx.clearRect(0, 0, W, H);
 
+  // Sky and sun are drawn in screen-space (not affected by camera)
   drawSky();
   drawSun();
   drawClouds();
+
+  // Apply camera + shake for world objects
+  ctx.save();
+  ctx.translate(shakeX, shakeY);
+  ctx.scale(cam.zoom, cam.zoom);
+  ctx.translate(-cam.x, -cam.y);
+
   drawGround();
+  drawCatapultBoundary();
+  drawTerrainHills();
+  drawPlatforms();
   drawBuildings();
+  drawBalloons();
   drawCatapult();
   drawFlyingRocket();
   drawParticles();
 
+  // End world-space drawing
+  ctx.restore();
+
+  // --- SCREEN-SPACE UI (drawn on top, unaffected by camera) ---
+  ctx.save();
+  ctx.translate(shakeX, shakeY);
+
   // Angle + power indicator when aiming
   if (isAiming && state === 'AIMING') {
-    const scale = Math.min(W, H) / 900;
+    const sPos = worldToScreen(catapultX, catapultBaseY - 120 * Math.min(W,H)/900);
     const angleDeg = Math.round((-catapultAngle) * 180 / Math.PI);
-
-    // Angle badge
-    const badgeX = catapultX;
-    const badgeY = catapultBaseY - 120 * scale;
     ctx.fillStyle = C.yellow;
     ctx.strokeStyle = C.black;
     ctx.lineWidth = 3;
     const bw = 70, bh = 28;
-    ctx.fillRect(badgeX - bw/2, badgeY - bh/2, bw, bh);
-    ctx.strokeRect(badgeX - bw/2, badgeY - bh/2, bw, bh);
+    ctx.fillRect(sPos.x - bw/2, sPos.y - bh/2, bw, bh);
+    ctx.strokeRect(sPos.x - bw/2, sPos.y - bh/2, bw, bh);
     ctx.fillStyle = C.black;
     ctx.font = `bold 16px 'Chakra Petch', sans-serif`;
     ctx.textAlign = 'center';
     ctx.textBaseline = 'middle';
-    ctx.fillText(`${angleDeg}°`, badgeX, badgeY);
+    ctx.fillText(`${angleDeg}°`, sPos.x, sPos.y);
     ctx.textBaseline = 'alphabetic';
   }
 
   // "CLICK TO SPLIT" indicator for cluster rocket in flight
   if (state === 'FLYING' && rocket && rocket.type === ROCKET_CLUSTER && !clusterSplit) {
+    const sPos = worldToScreen(rocket.x, rocket.y - 50);
     const pulse = 0.6 + Math.sin(animFrame * 0.15) * 0.4;
     ctx.globalAlpha = pulse;
     ctx.fillStyle = C.purple;
     ctx.strokeStyle = C.black;
     ctx.lineWidth = 3;
     const tw = 180, th = 32;
-    const tx = rocket.x - tw / 2;
-    const ty = rocket.y - 50;
-    ctx.fillRect(tx, ty, tw, th);
-    ctx.strokeRect(tx, ty, tw, th);
+    ctx.fillRect(sPos.x - tw/2, sPos.y - th/2, tw, th);
+    ctx.strokeRect(sPos.x - tw/2, sPos.y - th/2, tw, th);
     ctx.globalAlpha = 1;
     ctx.fillStyle = C.white;
     ctx.font = `bold 16px 'Fredoka', sans-serif`;
     ctx.textAlign = 'center';
     ctx.textBaseline = 'middle';
-    ctx.fillText('CLICK TO SPLIT!', rocket.x, ty + th / 2);
+    ctx.fillText('CLICK TO SPLIT!', sPos.x, sPos.y);
+    ctx.textBaseline = 'alphabetic';
+  }
+
+  // Rocket type label near catapult
+  if (state === 'AIMING' && !isAiming && selectedRocketType === ROCKET_CLUSTER) {
+    const sPos = worldToScreen(catapultX, catapultBaseY - 145 * Math.min(W,H)/900);
+    const pulse = 0.7 + Math.sin(animFrame * 0.1) * 0.3;
+    ctx.globalAlpha = pulse;
+    const lw = 130, lh = 26;
+    ctx.fillStyle = C.purple;
+    ctx.strokeStyle = C.black;
+    ctx.lineWidth = 2;
+    ctx.fillRect(sPos.x - lw/2, sPos.y - lh/2, lw, lh);
+    ctx.strokeRect(sPos.x - lw/2, sPos.y - lh/2, lw, lh);
+    ctx.globalAlpha = 1;
+    ctx.fillStyle = C.white;
+    ctx.font = `bold 13px 'Chakra Petch', sans-serif`;
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+    ctx.fillText('CLUSTER LOADED', sPos.x, sPos.y);
     ctx.textBaseline = 'alphabetic';
   }
 
   // Instructions flash on left when idle
   if (state === 'AIMING' && !isAiming && !rocket && animFrame % 120 < 80) {
-    const scale = Math.min(W, H) / 900;
+    const sPos = worldToScreen(catapultX, catapultBaseY + 50);
     ctx.fillStyle = C.black;
     ctx.globalAlpha = 0.6;
-    ctx.font = `bold ${Math.max(12, 14 * scale)}px 'Chakra Petch', sans-serif`;
+    ctx.font = `bold 14px 'Chakra Petch', sans-serif`;
     ctx.textAlign = 'center';
-    ctx.fillText('CLICK & DRAG HERE', catapultX, catapultBaseY + 50);
-    ctx.fillText('TO AIM', catapultX, catapultBaseY + 68);
+    ctx.fillText('DRAG UP TO AIM', sPos.x, sPos.y);
+    ctx.fillText('A/D TO MOVE', sPos.x, sPos.y + 18);
+    ctx.globalAlpha = 1;
+  }
+
+  // Level theme name flash at start
+  if (state === 'AIMING' && animFrame < 120) {
+    const def = getLevelDef(level);
+    const theme = (def.theme || 'plains').toUpperCase();
+    ctx.globalAlpha = Math.max(0, 1 - animFrame / 120);
+    ctx.fillStyle = C.white;
+    ctx.strokeStyle = C.black;
+    ctx.lineWidth = 3;
+    const tw = 200, th = 36;
+    ctx.fillRect(W/2 - tw/2, H * 0.3 - th/2, tw, th);
+    ctx.strokeRect(W/2 - tw/2, H * 0.3 - th/2, tw, th);
+    ctx.globalAlpha = Math.max(0, 1 - animFrame / 120);
+    ctx.fillStyle = C.black;
+    ctx.font = `bold 20px 'Fredoka', sans-serif`;
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+    ctx.fillText(theme, W/2, H * 0.3);
+    ctx.textBaseline = 'alphabetic';
     ctx.globalAlpha = 1;
   }
 
@@ -1665,6 +2498,7 @@ function draw() {
 
 // --- GAME LOOP ---
 function gameLoop() {
+  updateCamera();
   update();
   draw();
   requestAnimationFrame(gameLoop);
